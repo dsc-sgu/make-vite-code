@@ -1,4 +1,4 @@
 #!/bin/sh
 mkdir -p dist
-cat scripts.txt | xargs cat > dist/bundle.js
+cat scripts.txt | xargs cat | terser > dist/bundle.js
 
