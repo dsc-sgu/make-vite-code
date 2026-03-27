@@ -1,2 +1,2 @@
-var cart = [{ name: "Tea", price: 100 }]
+exports.cart = [{ name: "Tea", price: 100 }]
 

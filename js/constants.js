@@ -1,1 +1,1 @@
-var TAX = 0.2
+exports.TAX = 0.2
