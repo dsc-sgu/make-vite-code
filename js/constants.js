@@ -1,1 +1,1 @@
-exports.TAX = 0.2
+export const TAX = 0.2

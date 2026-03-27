@@ -1,6 +1,5 @@
-var { TAX } = require("js/constants.js")
+import { TAX } from "js/constants.js"
 
-exports.withTax = function (price) {
+export function withTax(price) {
   return price * (1 + TAX)
 }
-

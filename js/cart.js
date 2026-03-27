@@ -1,2 +1,1 @@
-exports.cart = [{ name: "Tea", price: 100 }]
-
+export const cart = [{ name: "Tea", price: 100 }]

@@ -1,5 +1,4 @@
-var { withTax } = require("js/price.js")
-var { cart } = require("js/cart.js")
+import { withTax } from "js/price.js"
+import { cart } from "js/cart.js"
 
 console.log(withTax(cart[0].price))
-
