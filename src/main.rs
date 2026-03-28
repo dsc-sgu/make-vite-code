@@ -2,6 +2,58 @@ use std::{collections::HashSet, fs, path::Path};
 
 use minify_js::{Session, TopLevelMode, minify};
 
+// `Module` - это учебное промежуточное представление файла.
+// Оно уже богаче, чем просто строка с кодом, но все еще сильно проще AST.
+// Этого уровня достаточно, чтобы:
+// 1. отдельно хранить imports
+// 2. отдельно хранить top-level statements
+// 3. позже принимать решение, какие exports/statement'ы можно выкинуть
+struct Module {
+    id: String,
+    imports: Vec<Import>,
+    statements: Vec<Statement>,
+}
+
+// Один import из конкретного модуля-источника.
+// Например:
+// import { withTax, price as productPrice } from "js/price.js"
+//
+// Здесь `dep` будет "js/price.js", а `bindings` опишут,
+// какие именно имена мы забираем из этого модуля.
+struct Import {
+    dep: String,
+    bindings: Vec<ImportBinding>,
+}
+
+// Одна связь "какое имя импортируем" -> "как оно называется локально".
+// Например:
+// import { price as productPrice } from "js/price.js"
+//
+// imported = "price"
+// local = "productPrice"
+struct ImportBinding {
+    imported: String,
+    local: String,
+}
+
+// `Statement` - это минимальная единица кода, с которой bundler уже может
+// работать осмысленно.
+//
+// Пока мы делим только на несколько простых случаев:
+// - обычная строка кода
+// - export const
+// - export function
+// - import без bindings
+//
+// Этого достаточно, чтобы на следующем шаге сказать:
+// "этот export не нужен, значит этот statement можно не рендерить".
+enum Statement {
+    ImportSideEffect,
+    Local(String),
+    ExportConst { name: String, code: String },
+    ExportFunction { name: String, code: String },
+}
+
 fn deps_from_script(content: &str) -> HashSet<String> {
     let mut deps = HashSet::new();
 
@@ -65,24 +117,6 @@ fn sorted_modules(file: impl AsRef<Path>) -> Vec<String> {
     // Для bundler без runtime это именно тот порядок, который нам нужен
     // для плоской склейки модулей в один файл.
     sorted
-}
-
-fn exported_names(content: &str) -> Vec<String> {
-    let mut names = Vec::new();
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-
-        if let Some(rest) = trimmed.strip_prefix("export const ") {
-            names.push(rest.split('=').next().unwrap().trim().to_string());
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("export function ") {
-            names.push(rest.split('(').next().unwrap().trim().to_string());
-        }
-    }
-
-    names
 }
 
 fn module_prefix(module: &str) -> String {
@@ -151,99 +185,122 @@ fn replace_identifiers(content: &str, replacements: &[(String, String)]) -> Stri
     result
 }
 
-fn transform_module(module: &str, content: &str, exported_bindings: &[(String, String)]) -> String {
-    let mut transformed = Vec::new();
-    // `replacements` - это таблица "локальное имя -> имя в итоговом бандле".
-    // Сюда заранее приходят экспорты текущего модуля:
-    // `withTax -> __js_price_js_withTax`.
-    // Ниже мы добавим сюда и импортированные имена:
-    // `TAX -> __js_constants_js_TAX`.
+fn parse_module(module: &str, content: &str) -> Module {
+    // Здесь строковый файл впервые превращается в более полезную структуру.
+    // Мы раскладываем модуль на две части:
+    // 1. какие bindings он импортирует
+    // 2. из каких top-level statements он состоит
     //
-    // В конце мы одним проходом заменим идентификаторы в коде по этой таблице.
-    let mut replacements = exported_bindings.to_vec();
+    // Это ключевая подготовка к tree shaking: позже можно будет решать,
+    // нужен ли конкретный export и нужно ли оставлять конкретный statement.
+    let mut imports = Vec::new();
+    let mut statements = Vec::new();
 
     for line in content.lines() {
         let trimmed = line.trim();
 
-        if let Some(imports) = trimmed.strip_prefix("import { ") {
-            // Именованный import не должен попасть в итоговый бандл как строка.
-            // Вместо этого мы запоминаем, что локальное имя ссылается на binding
-            // из другого модуля:
-            //
-            // import { TAX } from "js/constants.js"
-            //
-            // превращается не в код, а в правило замены:
-            // TAX -> __js_constants_js_TAX
-            //
-            // После этого саму строку import можно выбросить.
-            let (imports, dep) = imports.split_once(" } from ").unwrap();
+        if let Some(import_clause) = trimmed.strip_prefix("import { ") {
+            let (specifiers, dep) = import_clause.split_once(" } from ").unwrap();
             let dep = dep.trim_end_matches(';').trim();
             let dep = dep.trim_matches('"').trim_matches('\'');
-
-            for (imported, local) in parse_import_specifiers(imports) {
-                let dep_prefix = module_prefix(dep);
-                replacements.push((local, format!("{dep_prefix}{imported}")));
-            }
+            let bindings = parse_import_specifiers(specifiers)
+                .into_iter()
+                .map(|(imported, local)| ImportBinding { imported, local })
+                .collect();
+            imports.push(Import {
+                dep: dep.to_string(),
+                bindings,
+            });
             continue;
         }
 
         if trimmed.starts_with("import ") {
-            // Здесь тот же принцип для import без named bindings.
-            // В учебной версии нам нечего вставлять вместо такой строки,
-            // потому что все нужные модули уже окажутся в общем бандле
-            // за счет topological order.
+            statements.push(Statement::ImportSideEffect);
             continue;
         }
 
         if let Some(rest) = trimmed.strip_prefix("export const ") {
-            // Экспортируемое объявление остается объявлением, но имя должно стать
-            // уникальным внутри общего файла. Иначе два модуля могут экспортировать
-            // `value`, и после склейки будет конфликт.
-            //
-            // Было:
-            // export const cart = ...
-            //
-            // Станет:
-            // const __js_cart_js_cart = ...
-            //
-            // Сначала убираем слово `export`, а правило переименования добавляем
-            // в таблицу `replacements`.
             let name = rest.split('=').next().unwrap().trim();
-            let renamed = format!("{}{}", module_prefix(module), name);
-            replacements.push((name.to_string(), renamed.clone()));
-            transformed.push(line.replacen("export const ", "const ", 1));
+            statements.push(Statement::ExportConst {
+                name: name.to_string(),
+                code: line.replacen("export const ", "const ", 1),
+            });
             continue;
         }
 
         if let Some(rest) = trimmed.strip_prefix("export function ") {
-            // Для export function логика такая же: функция остается функцией,
-            // но ее имя потом будет заменено на уникальное имя бандла.
-            //
-            // Было:
-            // export function withTax(price) { ... }
-            //
-            // Станет:
-            // function __js_price_js_withTax(price) { ... }
             let name = rest.split('(').next().unwrap().trim();
-            let renamed = format!("{}{}", module_prefix(module), name);
-            replacements.push((name.to_string(), renamed.clone()));
-            transformed.push(line.replacen("export function ", "function ", 1));
+            statements.push(Statement::ExportFunction {
+                name: name.to_string(),
+                code: line.replacen("export function ", "function ", 1),
+            });
             continue;
         }
 
-        // Любая строка, которая не является import/export-директивой,
-        // пока переносится как есть. Переименование идентификаторов
-        // произойдет позже на всем модуле целиком.
-        transformed.push(line.to_string());
+        statements.push(Statement::Local(line.to_string()));
     }
 
-    // Здесь происходит главный шаг bundling без runtime:
-    // мы берем уже очищенный от import/export текст и подставляем вместо
-    // обычных локальных имен "склеенные" имена итогового файла.
-    //
-    // Важно, что это делается в самом конце, когда у нас уже собрана полная
-    // таблица замен и для импортов, и для экспортов текущего модуля.
-    replace_identifiers(&transformed.join("\n"), &replacements)
+    Module {
+        id: module.to_string(),
+        imports,
+        statements,
+    }
+}
+
+fn exported_bindings(module: &Module) -> Vec<(String, String)> {
+    let mut bindings = Vec::new();
+
+    for statement in &module.statements {
+        match statement {
+            Statement::ExportConst { name, .. } | Statement::ExportFunction { name, .. } => {
+                bindings.push((
+                    name.clone(),
+                    format!("{}{}", module_prefix(&module.id), name),
+                ));
+            }
+            Statement::ImportSideEffect | Statement::Local(_) => {}
+        }
+    }
+
+    bindings
+}
+
+fn render_module(module: &Module) -> String {
+    // На этом этапе модуль уже не просто строка, а небольшая структура:
+    // отдельно лежат imports и отдельно top-level statements.
+    // Это важная подготовка к tree shaking, потому что следующий шаг сможет
+    // решать судьбу каждого statement по отдельности, а не только модуля целиком.
+    let mut replacements = exported_bindings(module);
+    let mut rendered = Vec::new();
+
+    // Каждый import не попадает в итоговый код как строка.
+    // Вместо этого мы связываем локальное имя с уже "сплющенным" именем
+    // binding'а из другого модуля.
+    for import in &module.imports {
+        let dep_prefix = module_prefix(&import.dep);
+
+        for binding in &import.bindings {
+            replacements.push((
+                binding.local.clone(),
+                format!("{dep_prefix}{}", binding.imported),
+            ));
+        }
+    }
+
+    // Здесь мы превращаем top-level statements модуля в код итогового бандла.
+    // `export`-объявления остаются объявлениями, но их имена будут заменены
+    // на уникальные. `import`-строки исчезают полностью, потому что после
+    // topological sort нужные bindings уже окажутся в общем файле раньше.
+    for statement in &module.statements {
+        match statement {
+            Statement::ImportSideEffect => {}
+            Statement::Local(code)
+            | Statement::ExportConst { code, .. }
+            | Statement::ExportFunction { code, .. } => rendered.push(code.clone()),
+        }
+    }
+
+    replace_identifiers(&rendered.join("\n"), &replacements)
 }
 
 fn make_bundle(modules: Vec<String>) -> String {
@@ -251,14 +308,17 @@ fn make_bundle(modules: Vec<String>) -> String {
 
     for module in &modules {
         let content = fs::read_to_string(module).unwrap();
-        let exported_bindings = exported_names(&content)
-            .into_iter()
-            .map(|name| (name.clone(), format!("{}{}", module_prefix(module), name)))
-            .collect::<Vec<_>>();
-        let content = transform_module(module, &content, &exported_bindings);
-        bundle.push(content);
+        let module = parse_module(module, &content);
+        bundle.push(render_module(&module));
     }
 
+    // Пока tree shaking еще не включен, bundler просто:
+    // 1. парсит каждый модуль в структуру
+    // 2. рендерит модуль обратно в "плоский" код
+    // 3. склеивает все модули в порядке topological sort
+    //
+    // Когда дойдем до shaker'а, именно между parse и render появится шаг
+    // "оставить только нужные statements / exports".
     bundle.join("\n\n")
 }
 
