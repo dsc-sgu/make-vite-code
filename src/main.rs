@@ -1,4 +1,8 @@
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 use minify_js::{Session, TopLevelMode, minify};
 
@@ -134,6 +138,39 @@ fn module_prefix(module: &str) -> String {
     result
 }
 
+fn split_top_level_statements(content: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = Vec::new();
+    let mut depth = 0;
+
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        current.push(line.to_string());
+
+        for ch in line.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+
+        if depth == 0 {
+            statements.push(current.join("\n"));
+            current.clear();
+        }
+    }
+
+    if !current.is_empty() {
+        statements.push(current.join("\n"));
+    }
+
+    statements
+}
+
 fn parse_import_specifiers(specifiers: &str) -> Vec<(String, String)> {
     specifiers
         .split(',')
@@ -185,6 +222,36 @@ fn replace_identifiers(content: &str, replacements: &[(String, String)]) -> Stri
     result
 }
 
+fn identifiers_in(code: &str) -> HashSet<String> {
+    let mut identifiers = HashSet::new();
+    let chars = code.chars().collect::<Vec<_>>();
+    let mut index = 0;
+
+    while index < chars.len() {
+        let ch = chars[index];
+
+        if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' {
+            let start = index;
+            index += 1;
+
+            while index < chars.len() {
+                let next = chars[index];
+                if next.is_ascii_alphanumeric() || next == '_' || next == '$' {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+
+            identifiers.insert(chars[start..index].iter().collect::<String>());
+        } else {
+            index += 1;
+        }
+    }
+
+    identifiers
+}
+
 fn parse_module(module: &str, content: &str) -> Module {
     // Здесь строковый файл впервые превращается в более полезную структуру.
     // Мы раскладываем модуль на две части:
@@ -196,8 +263,8 @@ fn parse_module(module: &str, content: &str) -> Module {
     let mut imports = Vec::new();
     let mut statements = Vec::new();
 
-    for line in content.lines() {
-        let trimmed = line.trim();
+    for statement in split_top_level_statements(content) {
+        let trimmed = statement.trim();
 
         if let Some(import_clause) = trimmed.strip_prefix("import { ") {
             let (specifiers, dep) = import_clause.split_once(" } from ").unwrap();
@@ -223,7 +290,7 @@ fn parse_module(module: &str, content: &str) -> Module {
             let name = rest.split('=').next().unwrap().trim();
             statements.push(Statement::ExportConst {
                 name: name.to_string(),
-                code: line.replacen("export const ", "const ", 1),
+                code: statement.replacen("export const ", "const ", 1),
             });
             continue;
         }
@@ -232,12 +299,12 @@ fn parse_module(module: &str, content: &str) -> Module {
             let name = rest.split('(').next().unwrap().trim();
             statements.push(Statement::ExportFunction {
                 name: name.to_string(),
-                code: line.replacen("export function ", "function ", 1),
+                code: statement.replacen("export function ", "function ", 1),
             });
             continue;
         }
 
-        statements.push(Statement::Local(line.to_string()));
+        statements.push(Statement::Local(statement));
     }
 
     Module {
@@ -265,7 +332,145 @@ fn exported_bindings(module: &Module) -> Vec<(String, String)> {
     bindings
 }
 
-fn render_module(module: &Module) -> String {
+fn used_imports_in_module(module: &Module) -> Vec<(String, String)> {
+    // Эта функция отвечает на локальный вопрос:
+    // "какие import bindings реально используются внутри этого модуля?"
+    //
+    // Для этого мы смотрим только на код statement'ов, которые реально
+    // рендерятся в бандл, собираем все встретившиеся идентификаторы
+    // и затем сопоставляем их с локальными именами из `module.imports`.
+    //
+    // Например, если модуль написал:
+    // import { buildReceipt, formatMoney } from "js/lib/shop.js"
+    // import { makeSlug } from "js/lib/text.js"
+    //
+    // и в коде использует только `formatMoney` и `makeSlug`,
+    // то функция вернет:
+    // - ("js/lib/shop.js", "formatMoney")
+    // - ("js/lib/text.js", "makeSlug")
+    let mut kept_code = Vec::new();
+
+    for statement in &module.statements {
+        match statement {
+            Statement::ImportSideEffect => {}
+            Statement::Local(code)
+            | Statement::ExportConst { code, .. }
+            | Statement::ExportFunction { code, .. } => kept_code.push(code.clone()),
+        }
+    }
+
+    let identifiers = identifiers_in(&kept_code.join("\n"));
+    let mut used = Vec::new();
+
+    for import in &module.imports {
+        for binding in &import.bindings {
+            if identifiers.contains(&binding.local) {
+                used.push((import.dep.clone(), binding.imported.clone()));
+            }
+        }
+    }
+
+    used
+}
+
+fn collect_used_exports(modules: &[Module], entrypoint: &str) -> HashMap<String, HashSet<String>> {
+    // Это "mark"-фаза учебного tree shaking.
+    // Мы идем не по модулям целиком, а по конкретным export bindings:
+    // если entry использует `buildReceipt`, то помечаем именно его,
+    // а затем рекурсивно выясняем, какие еще exports нужны ему самому.
+    //
+    // Результат функции - карта вида:
+    // module id -> множество нужных export names
+    //
+    // Например:
+    // "js/lib/shop.js" -> {"buildReceipt", "formatMoney", "subtotal"}
+    //
+    // Это уже не "кто кого импортирует", а именно "какие bindings живы".
+    let modules_by_id = modules
+        .iter()
+        .map(|module| (module.id.clone(), module))
+        .collect::<HashMap<_, _>>();
+    let mut used_exports: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut pending = Vec::new();
+
+    // Стартуем не со всех exports подряд, а только с тех,
+    // которые реально используются в entry-модуле.
+    if let Some(entry_module) = modules_by_id.get(entrypoint) {
+        for (dep, imported) in used_imports_in_module(entry_module) {
+            pending.push((dep, imported));
+        }
+    }
+
+    while let Some((module_id, export_name)) = pending.pop() {
+        // Если этот export уже был помечен как нужный, второй раз
+        // разбирать его зависимости не надо.
+        let already_marked = used_exports
+            .entry(module_id.clone())
+            .or_default()
+            .insert(export_name.clone());
+
+        if !already_marked {
+            continue;
+        }
+
+        let Some(module) = modules_by_id.get(&module_id) else {
+            continue;
+        };
+
+        // Находим код конкретного export, который сейчас помечаем.
+        // В учебной версии это один statement: либо `export const`,
+        // либо `export function`.
+        let code = module
+            .statements
+            .iter()
+            .find_map(|statement| match statement {
+                Statement::ExportConst { name, code }
+                | Statement::ExportFunction { name, code }
+                    if name == &export_name =>
+                {
+                    Some(code.as_str())
+                }
+                Statement::ImportSideEffect | Statement::Local(_) => None,
+                _ => None,
+            });
+
+        let Some(code) = code else {
+            continue;
+        };
+
+        // Дальше ищем, от чего зависит этот export.
+        // Если внутри него встречается imported binding, значит нужно
+        // пометить соответствующий export в другом модуле.
+        let identifiers = identifiers_in(code);
+
+        for import in &module.imports {
+            for binding in &import.bindings {
+                if identifiers.contains(&binding.local) {
+                    pending.push((import.dep.clone(), binding.imported.clone()));
+                }
+            }
+        }
+
+        // Отдельно обрабатываем ссылки на другие exports того же модуля.
+        // Например:
+        // `buildReceipt` использует `subtotal` и `grandTotal`,
+        // значит они тоже должны считаться живыми.
+        for statement in &module.statements {
+            match statement {
+                Statement::ExportConst { name, .. } | Statement::ExportFunction { name, .. } => {
+                    if name != &export_name && identifiers.contains(name) {
+                        pending.push((module.id.clone(), name.clone()));
+                    }
+                }
+                Statement::ImportSideEffect | Statement::Local(_) => {}
+            }
+        }
+    }
+
+    used_exports
+}
+
+fn render_module(module: &Module, used_exports: Option<&HashSet<String>>) -> String {
     // На этом этапе модуль уже не просто строка, а небольшая структура:
     // отдельно лежат imports и отдельно top-level statements.
     // Это важная подготовка к tree shaking, потому что следующий шаг сможет
@@ -294,31 +499,39 @@ fn render_module(module: &Module) -> String {
     for statement in &module.statements {
         match statement {
             Statement::ImportSideEffect => {}
-            Statement::Local(code)
-            | Statement::ExportConst { code, .. }
-            | Statement::ExportFunction { code, .. } => rendered.push(code.clone()),
+            Statement::Local(code) => rendered.push(code.clone()),
+            Statement::ExportConst { name, code } | Statement::ExportFunction { name, code } => {
+                if used_exports.is_none_or(|used| used.contains(name)) {
+                    rendered.push(code.clone());
+                }
+            }
         }
     }
 
     replace_identifiers(&rendered.join("\n"), &replacements)
 }
 
-fn make_bundle(modules: Vec<String>) -> String {
+fn make_bundle(entrypoint: &str, module_ids: Vec<String>) -> String {
+    let modules = module_ids
+        .iter()
+        .map(|module_id| {
+            let content = fs::read_to_string(module_id).unwrap();
+            parse_module(module_id, &content)
+        })
+        .collect::<Vec<_>>();
+    let used_exports = collect_used_exports(&modules, entrypoint);
     let mut bundle = Vec::new();
 
+    // Теперь между parse и render появилась mark-фаза:
+    // сначала находим реально нужные exports,
+    // затем рендерим только их.
     for module in &modules {
-        let content = fs::read_to_string(module).unwrap();
-        let module = parse_module(module, &content);
-        bundle.push(render_module(&module));
+        let rendered = render_module(module, used_exports.get(&module.id));
+        if !rendered.trim().is_empty() {
+            bundle.push(rendered);
+        }
     }
 
-    // Пока tree shaking еще не включен, bundler просто:
-    // 1. парсит каждый модуль в структуру
-    // 2. рендерит модуль обратно в "плоский" код
-    // 3. склеивает все модули в порядке topological sort
-    //
-    // Когда дойдем до shaker'а, именно между parse и render появится шаг
-    // "оставить только нужные statements / exports".
     bundle.join("\n\n")
 }
 
@@ -338,7 +551,7 @@ fn main() {
     let entrypoint = std::env::args().nth(1).expect("entrypoint is required");
 
     let modules = sorted_modules(&entrypoint);
-    let bundle = make_bundle(modules);
+    let bundle = make_bundle(&entrypoint, modules);
     let bundle = minify_bundle(&bundle);
 
     fs::create_dir_all("dist").unwrap();
