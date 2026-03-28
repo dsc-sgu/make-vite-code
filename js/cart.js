@@ -1,1 +1,5 @@
-export const cart = [{ name: "Tea", price: 100 }]
+export const featuredProducts = [
+  { name: "Matcha", price: 540 },
+  { name: "Earl Grey", price: 330 },
+  { name: "Jasmine", price: 410 },
+]
